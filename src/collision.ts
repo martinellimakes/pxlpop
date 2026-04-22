@@ -81,34 +81,13 @@ function findSolidAdvertCell(
 ): HitResult | null {
   const cellSize = mode.pixelSize;
   const halfPixel = cellSize / 2;
-  const playerLeft = x - halfPixel;
-  const playerTop = y - halfPixel;
-  const playerRight = x + halfPixel;
-  const playerBottom = y + halfPixel;
+  const horizontal = Math.abs(dx) >= Math.abs(dy);
+  const epsilon = 0.001;
 
   for (const advert of ads) {
-    if (
-      playerRight <= advert.x ||
-      playerBottom <= advert.y ||
-      playerLeft >= advert.x + advert.width ||
-      playerTop >= advert.y + advert.height
-    ) {
-      continue;
-    }
-
-    const startColumn = clamp(Math.floor((playerLeft - advert.x) / cellSize), 0, advert.gridColumns - 1);
-    const endColumn = clamp(Math.floor((playerRight - advert.x - 0.001) / cellSize), 0, advert.gridColumns - 1);
-    const startRow = clamp(Math.floor((playerTop - advert.y) / cellSize), 0, advert.gridRows - 1);
-    const endRow = clamp(Math.floor((playerBottom - advert.y - 0.001) / cellSize), 0, advert.gridRows - 1);
-    const cells: Array<{ column: number; row: number }> = [];
-
-    for (let row = startRow; row <= endRow; row += 1) {
-      for (let column = startColumn; column <= endColumn; column += 1) {
-        cells.push({ column, row });
-      }
-    }
-
-    cells.sort((first, second) => collisionPriority(first, second, dx, dy));
+    const cells = horizontal
+      ? candidateCellsForHorizontalFace(advert, x, y, halfPixel, cellSize, dx, dy, epsilon)
+      : candidateCellsForVerticalFace(advert, x, y, halfPixel, cellSize, dx, dy, epsilon);
 
     for (const cell of cells) {
       const key = cell.column + ":" + cell.row;
@@ -136,6 +115,86 @@ function findSolidAdvertCell(
   return null;
 }
 
+function candidateCellsForHorizontalFace(
+  advert: AdRuntime,
+  x: number,
+  y: number,
+  halfPixel: number,
+  cellSize: number,
+  dx: number,
+  dy: number,
+  epsilon: number
+): Array<{ column: number; row: number }> {
+  if (dx === 0) {
+    return [];
+  }
+
+  const faceX = dx > 0 ? x + halfPixel - epsilon : x - halfPixel;
+  const top = y - halfPixel;
+  const bottom = y + halfPixel - epsilon;
+
+  if (
+    faceX < advert.x ||
+    faceX >= advert.x + advert.width ||
+    bottom < advert.y ||
+    top >= advert.y + advert.height
+  ) {
+    return [];
+  }
+
+  const column = clamp(Math.floor((faceX - advert.x) / cellSize), 0, advert.gridColumns - 1);
+  const startRow = clamp(Math.floor((top - advert.y) / cellSize), 0, advert.gridRows - 1);
+  const endRow = clamp(Math.floor((bottom - advert.y) / cellSize), 0, advert.gridRows - 1);
+  const cells: Array<{ column: number; row: number }> = [];
+
+  for (let row = startRow; row <= endRow; row += 1) {
+    cells.push({ column, row });
+  }
+
+  cells.sort((first, second) => secondaryAxisValue(first, dx, dy) - secondaryAxisValue(second, dx, dy));
+  return cells;
+}
+
+function candidateCellsForVerticalFace(
+  advert: AdRuntime,
+  x: number,
+  y: number,
+  halfPixel: number,
+  cellSize: number,
+  dx: number,
+  dy: number,
+  epsilon: number
+): Array<{ column: number; row: number }> {
+  if (dy === 0) {
+    return [];
+  }
+
+  const faceY = dy > 0 ? y + halfPixel - epsilon : y - halfPixel;
+  const left = x - halfPixel;
+  const right = x + halfPixel - epsilon;
+
+  if (
+    faceY < advert.y ||
+    faceY >= advert.y + advert.height ||
+    right < advert.x ||
+    left >= advert.x + advert.width
+  ) {
+    return [];
+  }
+
+  const row = clamp(Math.floor((faceY - advert.y) / cellSize), 0, advert.gridRows - 1);
+  const startColumn = clamp(Math.floor((left - advert.x) / cellSize), 0, advert.gridColumns - 1);
+  const endColumn = clamp(Math.floor((right - advert.x) / cellSize), 0, advert.gridColumns - 1);
+  const cells: Array<{ column: number; row: number }> = [];
+
+  for (let column = startColumn; column <= endColumn; column += 1) {
+    cells.push({ column, row });
+  }
+
+  cells.sort((first, second) => secondaryAxisValue(first, dx, dy) - secondaryAxisValue(second, dx, dy));
+  return cells;
+}
+
 // Destroy all solid cells the player's bounding box sweeps through on a
 // straight path. Used for mouse/pointer control where the pixel should follow
 // the cursor exactly with no bounce.
@@ -145,7 +204,8 @@ export function destroyAlongPath(
   startX: number,
   startY: number,
   endX: number,
-  endY: number
+  endY: number,
+  onRemove?: (advert: AdRuntime, key: string) => void
 ): void {
   const distance = Math.max(Math.abs(endX - startX), Math.abs(endY - startY));
   const steps = Math.max(1, Math.ceil(distance));
@@ -181,7 +241,8 @@ export function destroyAlongPath(
         for (let column = startColumn; column <= endColumn; column += 1) {
           const key = column + ":" + row;
 
-          if (advert.solid.has(key)) {
+          if (advert.solid.has(key) && !advert.removed.has(key)) {
+            onRemove?.(advert, key);
             advert.removed.add(key);
           }
         }
@@ -200,32 +261,6 @@ function impactNormal(dx: number, dy: number): { normalX: number; normalY: numbe
   }
 
   return { normalX: 0, normalY: -1 };
-}
-
-function collisionPriority(
-  first: { column: number; row: number },
-  second: { column: number; row: number },
-  dx: number,
-  dy: number
-): number {
-  const firstPrimary = primaryAxisValue(first, dx, dy);
-  const secondPrimary = primaryAxisValue(second, dx, dy);
-
-  if (firstPrimary !== secondPrimary) {
-    return firstPrimary - secondPrimary;
-  }
-
-  const firstSecondary = secondaryAxisValue(first, dx, dy);
-  const secondSecondary = secondaryAxisValue(second, dx, dy);
-  return firstSecondary - secondSecondary;
-}
-
-function primaryAxisValue(cell: { column: number; row: number }, dx: number, dy: number): number {
-  if (Math.abs(dx) >= Math.abs(dy)) {
-    return dx >= 0 ? cell.column : -cell.column;
-  }
-
-  return dy >= 0 ? cell.row : -cell.row;
 }
 
 function secondaryAxisValue(cell: { column: number; row: number }, dx: number, dy: number): number {

@@ -28,6 +28,11 @@ export type AdState = {
 // Solid is always a complete mask (every cell), so the client derives it from gridColumns/gridRows.
 export type AdStateSlim = Omit<AdState, "solid">;
 
+export type AdDelta = {
+  id: string;
+  removed: string[];
+};
+
 export type PlayerState = {
   color: string;
   id: string;
@@ -38,7 +43,8 @@ export type PlayerState = {
 };
 
 export type RoomStateMessage = {
-  ads: AdStateSlim[];
+  adDeltas?: AdDelta[];
+  ads?: AdStateSlim[];
   mode: ModeConfig;
   players: PlayerState[];
   type: "state";

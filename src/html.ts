@@ -111,6 +111,19 @@ export function renderHtml(initialMode: ModeConfig): string {
     <script>
       const initialMode = ${JSON.stringify(initialMode)};
       const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
+      const GRID_COLS = 3;
+      const GRID_ROWS = 3;
+      const ROOM_W = 640;
+      const ROOM_H = 360;
+      const roomKey = (col, row) => "room-" + col + "-" + row;
+      const roomBoundsFor = (col, row) => ({
+        minX: -960 + col * ROOM_W, maxX: -960 + (col + 1) * ROOM_W,
+        minY: -540 + row * ROOM_H, maxY: -540 + (row + 1) * ROOM_H
+      });
+      const roomContaining = (x, y) => ({
+        col: clamp(Math.floor((x + 960) / ROOM_W), 0, GRID_COLS - 1),
+        row: clamp(Math.floor((y + 540) / ROOM_H), 0, GRID_ROWS - 1)
+      });
       const arena = document.querySelector(".stage");
       const adsCanvas = document.querySelector(".ads");
       const adsContext = adsCanvas.getContext("2d");
@@ -123,7 +136,11 @@ export function renderHtml(initialMode: ModeConfig): string {
       const pressedKeys = new Set();
       const activeCollisions = new Set();
       let selfId = null;
-      let socket;
+      const roomConnections = new Map();
+      const roomPlayerLists = new Map();
+      const roomAdLists = new Map();
+      let currentRoomCol = 1;
+      let currentRoomRow = 1;
       let movementLoop = null;
       let trailAnimationFrame = null;
       let audioContext = null;
@@ -360,6 +377,42 @@ export function renderHtml(initialMode: ModeConfig): string {
         }
       };
 
+      const applyAdDeltas = (roomAds, deltas) => {
+        if (!roomAds || !deltas || deltas.length === 0) {
+          return false;
+        }
+
+        const byId = new Map(roomAds.map((advert) => [advert.id, advert]));
+        let changed = false;
+
+        for (const delta of deltas) {
+          const advert = byId.get(delta.id);
+
+          if (!advert || !delta.removed || delta.removed.length === 0) {
+            continue;
+          }
+
+          const removedSet = new Set(advert.removed);
+          let advertChanged = false;
+
+          for (const key of delta.removed) {
+            if (removedSet.has(key)) {
+              continue;
+            }
+
+            removedSet.add(key);
+            advert.removed.push(key);
+            advertChanged = true;
+          }
+
+          if (advertChanged) {
+            changed = true;
+          }
+        }
+
+        return changed;
+      };
+
       const syncPlayers = (players) => {
         const liveIds = new Set(players.map((player) => player.id));
 
@@ -384,6 +437,19 @@ export function renderHtml(initialMode: ModeConfig): string {
         }
 
         syncCollisions(players);
+      };
+
+      const rebuildWorld = () => {
+        const allPlayers = [];
+        for (const players of roomPlayerLists.values()) {
+          for (const p of players) allPlayers.push(p);
+        }
+        const allAds = [];
+        for (const [rk, ads] of roomAdLists) {
+          for (const ad of ads) allAds.push(Object.assign({}, ad, { id: rk + ":" + ad.id }));
+        }
+        syncAds(allAds);
+        syncPlayers(allPlayers);
       };
 
       const animateFrame = () => {
@@ -518,49 +584,116 @@ export function renderHtml(initialMode: ModeConfig): string {
         }
       };
 
-      const connect = () => {
-        socket = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/websocket");
+      const openConnection = (col, row, observe, inheritState) => {
+        const key = roomKey(col, row);
+        const wsBase = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/websocket";
+        const params = new URLSearchParams({ room: key });
+        if (observe) {
+          params.set("observe", "1");
+        } else if (inheritState) {
+          params.set("id", inheritState.id);
+          params.set("color", inheritState.color);
+          params.set("lastDx", String(inheritState.lastDx));
+          params.set("lastDy", String(inheritState.lastDy));
+          params.set("x", String(Math.round(inheritState.x)));
+          params.set("y", String(Math.round(inheritState.y)));
+        }
+        const ws = new WebSocket(wsBase + "?" + params);
+        const conn = { ws, observe, col, row, closing: false };
+        roomConnections.set(key, conn);
 
-        socket.addEventListener("message", (event) => {
+        ws.addEventListener("message", (event) => {
           let message;
-
-          try {
-            message = JSON.parse(event.data);
-          } catch {
-            return;
-          }
-
-          if (message.type === "welcome") {
+          try { message = JSON.parse(event.data); } catch { return; }
+          if (message.type === "welcome" && !observe) {
             selfId = message.id;
             applyMode(message.mode);
-            syncAds(message.ads);
-            syncPlayers(message.players);
+            roomAdLists.set(key, message.ads);
+            roomPlayerLists.set(key, message.players);
+            rebuildWorld();
           } else if (message.type === "state") {
-            applyMode(message.mode);
-            syncAds(message.ads);
-            syncPlayers(message.players);
+            if (!observe) applyMode(message.mode);
+            if (message.ads) {
+              roomAdLists.set(key, message.ads);
+            } else if (message.adDeltas) {
+              const roomAds = roomAdLists.get(key);
+              if (roomAds) {
+                applyAdDeltas(roomAds, message.adDeltas);
+              }
+            }
+            roomPlayerLists.set(key, message.players);
+            rebuildWorld();
+            if (!observe) checkTransition();
           }
         });
 
-        socket.addEventListener("close", () => {
-          window.setTimeout(connect, 500);
+        ws.addEventListener("close", () => {
+          if (conn.closing) return;
+          roomPlayerLists.delete(key);
+          roomAdLists.delete(key);
+          rebuildWorld();
+          window.setTimeout(() => {
+            if (roomConnections.get(key) === conn) {
+              openConnection(col, row, observe, null);
+            }
+          }, 500);
         });
+
+        return conn;
+      };
+
+      const checkTransition = () => {
+        if (!selfId) return;
+        const key = roomKey(currentRoomCol, currentRoomRow);
+        const players = roomPlayerLists.get(key) ?? [];
+        const self = players.find((p) => p.id === selfId);
+        if (!self) return;
+        const { col, row } = roomContaining(self.x, self.y);
+        if (col === currentRoomCol && row === currentRoomRow) return;
+        transitionRoom(col, row, self);
+      };
+
+      const transitionRoom = (newCol, newRow, self) => {
+        const oldCol = currentRoomCol;
+        const oldRow = currentRoomRow;
+        const oldKey = roomKey(oldCol, oldRow);
+
+        const oldConn = roomConnections.get(oldKey);
+        if (oldConn) {
+          oldConn.closing = true;
+          oldConn.ws.close();
+        }
+
+        currentRoomCol = newCol;
+        currentRoomRow = newRow;
+        selfId = null;
+
+        openConnection(newCol, newRow, false, self);
+        openConnection(oldCol, oldRow, true, null);
+      };
+
+      const currentPlayerSocket = () => {
+        const conn = roomConnections.get(roomKey(currentRoomCol, currentRoomRow));
+        return conn && !conn.observe && conn.ws.readyState === WebSocket.OPEN ? conn.ws : null;
       };
 
       const sendMove = (dx, dy) => {
-        if (!socket || socket.readyState !== WebSocket.OPEN) {
-          return;
-        }
-
-        socket.send(JSON.stringify({ type: "move", dx, dy }));
+        const ws = currentPlayerSocket();
+        if (ws) ws.send(JSON.stringify({ type: "move", dx, dy }));
       };
 
       const sendPosition = (x, y) => {
-        if (!socket || socket.readyState !== WebSocket.OPEN) {
-          return;
-        }
+        const ws = currentPlayerSocket();
+        if (ws) ws.send(JSON.stringify({ type: "position", x, y }));
+      };
 
-        socket.send(JSON.stringify({ type: "position", x, y }));
+      const connectAllRooms = () => {
+        for (let col = 0; col < GRID_COLS; col += 1) {
+          for (let row = 0; row < GRID_ROWS; row += 1) {
+            const isPlayerRoom = col === 1 && row === 1;
+            openConnection(col, row, !isPlayerRoom, null);
+          }
+        }
       };
 
       const pointerToArenaPosition = (event) => {
@@ -744,7 +877,7 @@ export function renderHtml(initialMode: ModeConfig): string {
       applyMode(initialMode);
       fitAdsCanvas();
       trailAnimationFrame = window.requestAnimationFrame(animateFrame);
-      connect();
+      connectAllRooms();
     </script>
   </body>
 </html>`;

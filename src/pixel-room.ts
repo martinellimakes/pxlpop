@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
-import { bounceVector, clamp, maxX, maxY, normalizeCoordinate, normalizeDelta } from "./math";
+import { bounceVector, clamp, normalizeCoordinate, normalizeDelta, roomBounds, ROOM_W, ROOM_H } from "./math";
 import { ADVERT_IMAGE_PATHS, type AdvertImagePath, createAdForImagePath, createAdsForMode, modeById, modeForDate } from "./modes";
-import type { AdState, AdStateSlim, ModeConfig, PlayerState, RoomStateMessage, WelcomeMessage } from "./types";
+import type { AdDelta, AdState, AdStateSlim, ModeConfig, PlayerState, RoomStateMessage, WelcomeMessage } from "./types";
 import { type AdRuntime, destroyAlongPath, resolveImpactPosition, toAdRuntime, traceAdvertHit } from "./collision";
 
 // How many recent paths to remember when picking replacements.
@@ -23,23 +23,53 @@ export class PixelRoom extends DurableObject {
   private currentMode: ModeConfig;
   private adHistory: AdvertImagePath[] = [];
   private pendingReplacements: PendingReplacement[] = [];
+  private roomCol = 1;
+  private roomRow = 1;
+  private roomInitialized = false;
+  private observers = new Set<WebSocket>();
+  private readonly MAX_PLAYERS = 25;
+  private adsDirty = false;
+  private adDeltas = new Map<string, Set<string>>();
 
-  constructor(ctx: DurableObjectState, _env: unknown) {
+  constructor(ctx: DurableObjectState, _env: never) {
     super(ctx, _env);
     this.currentMode = modeForDate(new Date());
-    this.ads = createAdsForMode(this.currentMode, this.pickInitialPaths()).map(toAdRuntime);
+    this.ads = [];
+  }
+
+  private initRoom(col: number, row: number): void {
+    if (this.roomInitialized) {
+      return;
+    }
+
+    this.roomInitialized = true;
+    this.roomCol = col;
+    this.roomRow = row;
+
+    const centerX = -960 + (col + 0.5) * ROOM_W;
+    const centerY = -540 + (row + 0.5) * ROOM_H;
+    this.ads = createAdsForMode(this.currentMode, this.pickInitialPaths(), centerX, centerY).map(toAdRuntime);
+    this.adsDirty = true;
   }
 
   async fetch(request: Request): Promise<Response> {
     this.syncModeWithDate(new Date());
     const url = new URL(request.url);
 
+    const col = parseInt(url.searchParams.get("col") ?? "1", 10);
+    const row = parseInt(url.searchParams.get("row") ?? "1", 10);
+    this.initRoom(isNaN(col) ? 1 : col, isNaN(row) ? 1 : row);
+
     if (url.pathname === "/mode" && request.method === "POST") {
       const body = await request.json() as { modeId?: string };
       const mode = modeById(body.modeId) ?? modeForDate(new Date());
       this.currentMode = mode;
       this.pendingReplacements = [];
-      this.ads = createAdsForMode(mode, this.pickInitialPaths()).map(toAdRuntime);
+      const centerX = -960 + (this.roomCol + 0.5) * ROOM_W;
+      const centerY = -540 + (this.roomRow + 0.5) * ROOM_H;
+      this.ads = createAdsForMode(mode, this.pickInitialPaths(), centerX, centerY).map(toAdRuntime);
+      this.adsDirty = true;
+      this.adDeltas.clear();
       this.broadcastState();
       return new Response(null, { status: 204 });
     }
@@ -50,7 +80,41 @@ export class PixelRoom extends DurableObject {
 
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
-    const player = this.createPlayer();
+
+    // Observer path
+    if (url.searchParams.get("observe") === "1") {
+      server.accept();
+      this.observers.add(server);
+
+      server.send(JSON.stringify({
+        type: "state",
+        ads: this.serializeAdsSlim(),
+        mode: this.currentMode,
+        players: this.serializePlayers()
+      } satisfies RoomStateMessage));
+
+      server.addEventListener("close", () => {
+        this.observers.delete(server);
+      });
+
+      server.addEventListener("error", () => {
+        this.observers.delete(server);
+      });
+
+      return new Response(null, {
+        status: 101,
+        webSocket: client
+      });
+    }
+
+    // Player path — enforce MAX_PLAYERS
+    if (this.players.size >= this.MAX_PLAYERS) {
+      server.accept();
+      server.close(1008, "Room full");
+      return new Response("Room full", { status: 503 });
+    }
+
+    const player = this.createPlayer(url);
 
     server.accept();
     this.players.set(server, player);
@@ -113,8 +177,8 @@ export class PixelRoom extends DurableObject {
     }
 
     if (msg.type === "position") {
-      const nextX = clamp(normalizeCoordinate(msg.x), -maxX(), maxX());
-      const nextY = clamp(normalizeCoordinate(msg.y), -maxY(), maxY());
+      const nextX = clamp(normalizeCoordinate(msg.x), -960, 960);
+      const nextY = clamp(normalizeCoordinate(msg.y), -540, 540);
       this.applyPlayerPosition(player, nextX, nextY);
       this.checkAndReplaceEatenAds();
       this.broadcastState();
@@ -128,13 +192,27 @@ export class PixelRoom extends DurableObject {
   }
 
   private broadcastState(): void {
-    this.processPendingReplacements();
-    const payload = JSON.stringify({
+    const replacementsApplied = this.processPendingReplacements();
+    if (replacementsApplied) {
+      this.adsDirty = true;
+    }
+
+    const message: RoomStateMessage = {
       type: "state",
-      ads: this.serializeAdsSlim(),
       mode: this.currentMode,
       players: this.serializePlayers()
-    } satisfies RoomStateMessage);
+    };
+
+    if (this.adsDirty) {
+      message.ads = this.serializeAdsSlim();
+    } else {
+      const adDeltas = this.serializeAdDeltas();
+      if (adDeltas.length > 0) {
+        message.adDeltas = adDeltas;
+      }
+    }
+
+    const payload = JSON.stringify(message satisfies RoomStateMessage);
 
     for (const socket of this.players.keys()) {
       try {
@@ -143,6 +221,17 @@ export class PixelRoom extends DurableObject {
         this.removePlayer(socket);
       }
     }
+
+    for (const socket of this.observers) {
+      try {
+        socket.send(payload);
+      } catch {
+        this.observers.delete(socket);
+      }
+    }
+
+    this.adsDirty = false;
+    this.adDeltas.clear();
   }
 
   private serializePlayers(): PlayerState[] {
@@ -164,14 +253,53 @@ export class PixelRoom extends DurableObject {
     }));
   }
 
-  private createPlayer(): PlayerState {
+  private serializeAdDeltas(): AdDelta[] {
+    const deltas: AdDelta[] = [];
+
+    for (const [id, removed] of this.adDeltas) {
+      if (removed.size === 0) {
+        continue;
+      }
+
+      deltas.push({
+        id,
+        removed: [...removed]
+      });
+    }
+
+    return deltas;
+  }
+
+  private createPlayer(url: URL): PlayerState {
+    const bounds = roomBounds(this.roomCol, this.roomRow);
+
+    const idParam = url.searchParams.get("id");
+    const colorParam = url.searchParams.get("color");
+    const lastDxParam = url.searchParams.get("lastDx");
+    const lastDyParam = url.searchParams.get("lastDy");
+    const xParam = url.searchParams.get("x");
+    const yParam = url.searchParams.get("y");
+
+    if (idParam && colorParam && lastDxParam && lastDyParam && xParam && yParam) {
+      const parsedX = normalizeCoordinate(parseFloat(xParam));
+      const parsedY = normalizeCoordinate(parseFloat(yParam));
+      return {
+        color: colorParam,
+        id: idParam,
+        lastDx: normalizeDelta(parseFloat(lastDxParam)),
+        lastDy: normalizeDelta(parseFloat(lastDyParam)),
+        x: clamp(parsedX, bounds.minX, bounds.maxX),
+        y: clamp(parsedY, bounds.minY, bounds.maxY)
+      };
+    }
+
     return {
       color: randomColor(),
       id: crypto.randomUUID(),
       lastDx: 0,
       lastDy: 0,
-      x: Math.round((Math.random() - 0.5) * 800),
-      y: -400
+      x: Math.round(bounds.minX + Math.random() * (bounds.maxX - bounds.minX)),
+      y: bounds.minY + 20
     };
   }
 
@@ -181,7 +309,11 @@ export class PixelRoom extends DurableObject {
     if (mode.id !== this.currentMode.id) {
       this.currentMode = mode;
       this.pendingReplacements = [];
-      this.ads = createAdsForMode(mode, this.pickInitialPaths()).map(toAdRuntime);
+      const centerX = -960 + (this.roomCol + 0.5) * ROOM_W;
+      const centerY = -540 + (this.roomRow + 0.5) * ROOM_H;
+      this.ads = createAdsForMode(mode, this.pickInitialPaths(), centerX, centerY).map(toAdRuntime);
+      this.adsDirty = true;
+      this.adDeltas.clear();
     }
   }
 
@@ -216,11 +348,13 @@ export class PixelRoom extends DurableObject {
   // Mouse/pointer control: pixel follows cursor exactly, destroying cells in its
   // path. No bounce, no velocity — cursor always matches pixel position.
   private applyPlayerPosition(player: PlayerState, nextX: number, nextY: number): void {
-    const clampedX = clamp(nextX, -maxX(), maxX());
-    const clampedY = clamp(nextY, -maxY(), maxY());
+    const clampedX = clamp(nextX, -960, 960);
+    const clampedY = clamp(nextY, -540, 540);
 
     if (this.currentMode.behavior === "advert-destruction") {
-      destroyAlongPath(this.ads, this.currentMode, player.x, player.y, clampedX, clampedY);
+      destroyAlongPath(this.ads, this.currentMode, player.x, player.y, clampedX, clampedY, (advert, key) => {
+        this.recordAdRemoval(advert, key);
+      });
     }
 
     player.lastDx = 0;
@@ -230,6 +364,7 @@ export class PixelRoom extends DurableObject {
   }
 
   private checkAndReplaceEatenAds(): void {
+    const bounds = roomBounds(this.roomCol, this.roomRow);
     const pendingIds = new Set(this.pendingReplacements.map((p) => p.id));
 
     for (let index = this.ads.length - 1; index >= 0; index -= 1) {
@@ -241,8 +376,8 @@ export class PixelRoom extends DurableObject {
 
       this.recordUsed(ad.imagePath as AdvertImagePath);
       const nextPath = this.pickAdPath();
-      const newX = clamp(ad.x + Math.round((Math.random() - 0.5) * 160), -800, 700);
-      const newY = clamp(ad.y + Math.round((Math.random() - 0.5) * 100), -350, 350);
+      const newX = clamp(ad.x + Math.round((Math.random() - 0.5) * 160), bounds.minX + 20, bounds.maxX - 300);
+      const newY = clamp(ad.y + Math.round((Math.random() - 0.5) * 100), bounds.minY + 20, bounds.maxY - 250);
 
       this.pendingReplacements.push({
         id: ad.id,
@@ -253,11 +388,13 @@ export class PixelRoom extends DurableObject {
       });
 
       this.ads.splice(index, 1);
+      this.adsDirty = true;
     }
   }
 
-  private processPendingReplacements(): void {
+  private processPendingReplacements(): boolean {
     const now = Date.now();
+    let changed = false;
 
     for (let index = this.pendingReplacements.length - 1; index >= 0; index -= 1) {
       const pending = this.pendingReplacements[index];
@@ -270,14 +407,17 @@ export class PixelRoom extends DurableObject {
         pending.id, pending.imagePath, pending.x, pending.y, this.currentMode.pixelSize
       )));
       this.pendingReplacements.splice(index, 1);
+      changed = true;
     }
+
+    return changed;
   }
 
   private applyPlayerMotion(player: PlayerState, nextX: number, nextY: number, dx: number, dy: number): void {
-    const clampedX = clamp(nextX, -maxX(), maxX());
-    const clampedY = clamp(nextY, -maxY(), maxY());
+    const clampedX = clamp(nextX, -960, 960);
+    const clampedY = clamp(nextY, -540, 540);
 
-    // Reflect velocity when clamped against a wall so the ball bounces.
+    // Reflect velocity when clamped against a world edge so the ball bounces.
     if (clampedX !== nextX) dx = -dx;
     if (clampedY !== nextY) dy = -dy;
 
@@ -299,15 +439,31 @@ export class PixelRoom extends DurableObject {
       return;
     }
 
-    hit.advert.removed.add(hit.column + ":" + hit.row);
+    this.recordAdRemoval(hit.advert, hit.column + ":" + hit.row);
 
     const bounced = bounceVector(dx, dy, hit.normalX, hit.normalY);
     player.lastDx = Math.round(bounced.x * this.currentMode.step);
     player.lastDy = Math.round(bounced.y * this.currentMode.step);
 
     const resolved = resolveImpactPosition(hit, this.currentMode.pixelSize, clampedX, clampedY);
-    player.x = clamp(resolved.x, -maxX(), maxX());
-    player.y = clamp(resolved.y, -maxY(), maxY());
+    player.x = clamp(resolved.x, -960, 960);
+    player.y = clamp(resolved.y, -540, 540);
+  }
+
+  private recordAdRemoval(advert: AdRuntime, key: string): void {
+    if (advert.removed.has(key)) {
+      return;
+    }
+
+    advert.removed.add(key);
+
+    let removed = this.adDeltas.get(advert.id);
+    if (!removed) {
+      removed = new Set<string>();
+      this.adDeltas.set(advert.id, removed);
+    }
+
+    removed.add(key);
   }
 }
 

@@ -50,3 +50,17 @@ function normalizeVector(x: number, y: number): { x: number; y: number } {
     y: y / length
   };
 }
+
+export const GRID_COLS = 3;
+export const GRID_ROWS = 3;
+export const ROOM_W = 640;
+export const ROOM_H = 360;
+
+export function roomBounds(col: number, row: number): { minX: number; maxX: number; minY: number; maxY: number } {
+  return {
+    minX: -960 + col * ROOM_W,
+    maxX: -960 + (col + 1) * ROOM_W,
+    minY: -540 + row * ROOM_H,
+    maxY: -540 + (row + 1) * ROOM_H
+  };
+}

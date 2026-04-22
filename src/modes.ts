@@ -84,18 +84,18 @@ export function createAdForImagePath(
   };
 }
 
-const AD_SLOTS: Array<{ id: string; x: number; y: number }> = [
-  { id: "ad-left", x: -360, y: -300 },
-  { id: "ad-right", x: 40, y: 220 }
+const AD_SLOTS: Array<{ id: string; dx: number; dy: number }> = [
+  { id: "ad-left", dx: -270, dy: -100 },
+  { id: "ad-right", dx: 20, dy: -60 }
 ];
 
-export function createAdsForMode(mode: ModeConfig, imagePaths: [AdvertImagePath, AdvertImagePath]): AdState[] {
+export function createAdsForMode(mode: ModeConfig, imagePaths: [AdvertImagePath, AdvertImagePath], roomCenterX = 0, roomCenterY = 0): AdState[] {
   if (mode.behavior !== "advert-destruction") {
     return [];
   }
 
   return AD_SLOTS.map((slot, index) =>
-    createAdForImagePath(slot.id, imagePaths[index], slot.x, slot.y, mode.pixelSize)
+    createAdForImagePath(slot.id, imagePaths[index], slot.dx + roomCenterX, slot.dy + roomCenterY, mode.pixelSize)
   );
 }
 
