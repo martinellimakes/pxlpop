@@ -1,0 +1,31 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "pxlpop",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-04-21",
+  "assets": {
+    "binding": "ASSETS",
+    "directory": "./src/assets"
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "PIXEL_ROOM",
+        "class_name": "PixelRoom"
+      }
+    ]
+  },
+  "triggers": {
+    "crons": [
+      "0 0 * * *"
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "PixelRoom"
+      ]
+    }
+  ]
+}
