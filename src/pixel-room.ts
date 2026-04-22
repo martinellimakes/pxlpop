@@ -7,12 +7,22 @@ import { type AdRuntime, destroyAlongPath, resolveImpactPosition, toAdRuntime, t
 // How many recent paths to remember when picking replacements.
 // With 11 ads and 2 slots, keeping 6 ensures we always have at least 3 candidates.
 const HISTORY_SIZE = 6;
+const REPLACEMENT_DELAY_MS = 1500;
+
+type PendingReplacement = {
+  id: string;
+  imagePath: AdvertImagePath;
+  replaceAt: number;
+  x: number;
+  y: number;
+};
 
 export class PixelRoom extends DurableObject {
   private ads: AdRuntime[];
   private players = new Map<WebSocket, PlayerState>();
   private currentMode: ModeConfig;
   private adHistory: AdvertImagePath[] = [];
+  private pendingReplacements: PendingReplacement[] = [];
 
   constructor(ctx: DurableObjectState, _env: unknown) {
     super(ctx, _env);
@@ -28,6 +38,7 @@ export class PixelRoom extends DurableObject {
       const body = await request.json() as { modeId?: string };
       const mode = modeById(body.modeId) ?? modeForDate(new Date());
       this.currentMode = mode;
+      this.pendingReplacements = [];
       this.ads = createAdsForMode(mode, this.pickInitialPaths()).map(toAdRuntime);
       this.broadcastState();
       return new Response(null, { status: 204 });
@@ -82,20 +93,28 @@ export class PixelRoom extends DurableObject {
       return;
     }
 
-    const message = JSON.parse(raw);
+    let message: unknown;
 
-    if (message.type === "move") {
-      const dx = normalizeDelta(message.dx);
-      const dy = normalizeDelta(message.dy);
+    try {
+      message = JSON.parse(raw);
+    } catch {
+      return;
+    }
+
+    const msg = message as Record<string, unknown>;
+
+    if (msg.type === "move") {
+      const dx = normalizeDelta(msg.dx);
+      const dy = normalizeDelta(msg.dy);
       this.applyPlayerMotion(player, player.x + dx, player.y + dy, dx, dy);
       this.checkAndReplaceEatenAds();
       this.broadcastState();
       return;
     }
 
-    if (message.type === "position") {
-      const nextX = clamp(normalizeCoordinate(message.x), -maxX(), maxX());
-      const nextY = clamp(normalizeCoordinate(message.y), -maxY(), maxY());
+    if (msg.type === "position") {
+      const nextX = clamp(normalizeCoordinate(msg.x), -maxX(), maxX());
+      const nextY = clamp(normalizeCoordinate(msg.y), -maxY(), maxY());
       this.applyPlayerPosition(player, nextX, nextY);
       this.checkAndReplaceEatenAds();
       this.broadcastState();
@@ -109,6 +128,7 @@ export class PixelRoom extends DurableObject {
   }
 
   private broadcastState(): void {
+    this.processPendingReplacements();
     const payload = JSON.stringify({
       type: "state",
       ads: this.serializeAdsSlim(),
@@ -160,6 +180,7 @@ export class PixelRoom extends DurableObject {
 
     if (mode.id !== this.currentMode.id) {
       this.currentMode = mode;
+      this.pendingReplacements = [];
       this.ads = createAdsForMode(mode, this.pickInitialPaths()).map(toAdRuntime);
     }
   }
@@ -209,22 +230,56 @@ export class PixelRoom extends DurableObject {
   }
 
   private checkAndReplaceEatenAds(): void {
-    for (let index = 0; index < this.ads.length; index += 1) {
+    const pendingIds = new Set(this.pendingReplacements.map((p) => p.id));
+
+    for (let index = this.ads.length - 1; index >= 0; index -= 1) {
       const ad = this.ads[index];
 
-      if (ad.removed.size < ad.solid.size) {
+      if (ad.removed.size < ad.solid.size || pendingIds.has(ad.id)) {
         continue;
       }
 
       this.recordUsed(ad.imagePath as AdvertImagePath);
       const nextPath = this.pickAdPath();
-      this.ads[index] = toAdRuntime(createAdForImagePath(ad.id, nextPath, ad.x, ad.y, this.currentMode.pixelSize));
+      const newX = clamp(ad.x + Math.round((Math.random() - 0.5) * 160), -800, 700);
+      const newY = clamp(ad.y + Math.round((Math.random() - 0.5) * 100), -350, 350);
+
+      this.pendingReplacements.push({
+        id: ad.id,
+        imagePath: nextPath,
+        replaceAt: Date.now() + REPLACEMENT_DELAY_MS,
+        x: newX,
+        y: newY
+      });
+
+      this.ads.splice(index, 1);
+    }
+  }
+
+  private processPendingReplacements(): void {
+    const now = Date.now();
+
+    for (let index = this.pendingReplacements.length - 1; index >= 0; index -= 1) {
+      const pending = this.pendingReplacements[index];
+
+      if (now < pending.replaceAt) {
+        continue;
+      }
+
+      this.ads.push(toAdRuntime(createAdForImagePath(
+        pending.id, pending.imagePath, pending.x, pending.y, this.currentMode.pixelSize
+      )));
+      this.pendingReplacements.splice(index, 1);
     }
   }
 
   private applyPlayerMotion(player: PlayerState, nextX: number, nextY: number, dx: number, dy: number): void {
     const clampedX = clamp(nextX, -maxX(), maxX());
     const clampedY = clamp(nextY, -maxY(), maxY());
+
+    // Reflect velocity when clamped against a wall so the ball bounces.
+    if (clampedX !== nextX) dx = -dx;
+    if (clampedY !== nextY) dy = -dy;
 
     if (this.currentMode.behavior !== "advert-destruction") {
       player.lastDx = dx;

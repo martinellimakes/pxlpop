@@ -13,6 +13,8 @@ export function renderHtml(initialMode: ModeConfig): string {
         --bg: ${initialMode.background};
         --glow: ${initialMode.glow};
         --pixel-size: ${initialMode.pixelSize}px;
+        --cam-x: 0px;
+        --cam-y: 0px;
       }
 
       * {
@@ -30,8 +32,8 @@ export function renderHtml(initialMode: ModeConfig): string {
         overflow: hidden;
         cursor: none;
         background:
-          radial-gradient(circle at center, var(--glow), transparent 18vmin),
-          radial-gradient(circle at center, #101010 0%, var(--bg) 55%);
+          radial-gradient(circle at calc(50% + var(--cam-x)) calc(50% + var(--cam-y)), var(--glow), transparent 18vmin),
+          radial-gradient(circle at calc(50% + var(--cam-x)) calc(50% + var(--cam-y)), #101010 0%, var(--bg) 55%);
       }
 
       .stage {
@@ -108,6 +110,7 @@ export function renderHtml(initialMode: ModeConfig): string {
     </main>
     <script>
       const initialMode = ${JSON.stringify(initialMode)};
+      const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
       const arena = document.querySelector(".stage");
       const adsCanvas = document.querySelector(".ads");
       const adsContext = adsCanvas.getContext("2d");
@@ -125,6 +128,13 @@ export function renderHtml(initialMode: ModeConfig): string {
       let trailAnimationFrame = null;
       let audioContext = null;
       let draggingPointerId = null;
+      let panPointerId = null;
+      let panStartX = 0;
+      let panStartY = 0;
+      let panStartCamX = 0;
+      let panStartCamY = 0;
+      let cameraX = 0;
+      let cameraY = 0;
       let currentMode = initialMode;
       const controls = {
         down: ["ArrowDown", "KeyS"],
@@ -134,6 +144,10 @@ export function renderHtml(initialMode: ModeConfig): string {
       };
 
       const applyMode = (mode) => {
+        if (currentMode && currentMode.id === mode.id) {
+          return;
+        }
+
         currentMode = mode;
         document.documentElement.style.setProperty("--bg", mode.background);
         document.documentElement.style.setProperty("--glow", mode.glow);
@@ -152,6 +166,9 @@ export function renderHtml(initialMode: ModeConfig): string {
       };
 
       // Cached removed Sets keyed by advert id — rebuilt only when the removed list changes.
+      // Appearance animation: maps advert id → timestamp when it first appeared.
+      const advertAppearTimes = new Map();
+      const AD_APPEAR_DURATION = 500;
       const advertRemovedSets = new Map();
 
       const renderAds = () => {
@@ -165,10 +182,26 @@ export function renderHtml(initialMode: ModeConfig): string {
 
         for (const advert of advertStates.values()) {
           const cellSize = currentMode.pixelSize;
-          const left = width / 2 + advert.x;
-          const top = height / 2 + advert.y;
+          const left = width / 2 + cameraX + advert.x;
+          const top = height / 2 + cameraY + advert.y;
           const removed = advertRemovedSets.get(advert.id);
           const image = advertImages.get(advert.imagePath);
+
+          const appearTime = advertAppearTimes.get(advert.id);
+          const appearT = appearTime
+            ? Math.min(1, (Date.now() - appearTime) / AD_APPEAR_DURATION)
+            : 1;
+
+          if (appearT < 1) {
+            const scale = 0.6 + appearT * 0.4;
+            const cx = left + advert.width / 2;
+            const cy = top + advert.height / 2;
+            adsContext.save();
+            adsContext.globalAlpha = appearT;
+            adsContext.translate(cx, cy);
+            adsContext.scale(scale, scale);
+            adsContext.translate(-cx, -cy);
+          }
 
           if (image && image.complete && image.naturalWidth > 0) {
             adsContext.drawImage(image, left, top, advert.width, advert.height);
@@ -177,14 +210,63 @@ export function renderHtml(initialMode: ModeConfig): string {
             adsContext.fillRect(left, top, advert.width, advert.height);
           }
 
-          if (removed) {
+          if (appearT < 1) {
+            adsContext.restore();
+          }
+
+          if (removed && appearT === 1 && removed.size > 0) {
+            adsContext.fillStyle = "rgba(0, 0, 0, 0.75)";
+
             for (const key of removed) {
               const colonIndex = key.indexOf(":");
               const col = Number(key.slice(0, colonIndex));
               const row = Number(key.slice(colonIndex + 1));
-              adsContext.clearRect(left + col * cellSize, top + row * cellSize, cellSize, cellSize);
+              adsContext.fillRect(left + col * cellSize, top + row * cellSize, cellSize, cellSize);
             }
           }
+        }
+
+        // Off-screen advert edge indicators
+        const margin = 40;
+
+        for (const advert of advertStates.values()) {
+          const left = width / 2 + cameraX + advert.x;
+          const top = height / 2 + cameraY + advert.y;
+          const right = left + advert.width;
+          const bottom = top + advert.height;
+          const offLeft = right < 0;
+          const offRight = left > width;
+          const offTop = bottom < 0;
+          const offBottom = top > height;
+
+          if (!offLeft && !offRight && !offTop && !offBottom) {
+            continue;
+          }
+
+          const color = advert.color;
+          const colorSolid = color.replace("0.85", "0.55");
+          const colorFade = color.replace("0.85", "0");
+          const cy = clamp((top + bottom) / 2, 0, height);
+          const cx = clamp((left + right) / 2, 0, width);
+          const radiusH = Math.max(20, advert.height / 2);
+          const radiusW = Math.max(20, advert.width / 2);
+
+          const drawSemicircle = (ox, oy, radius, startAngle, endAngle) => {
+            const grad = adsContext.createRadialGradient(ox, oy, 0, ox, oy, radius);
+            grad.addColorStop(0, colorSolid);
+            grad.addColorStop(1, colorFade);
+            adsContext.fillStyle = grad;
+            adsContext.beginPath();
+            adsContext.moveTo(ox, oy);
+            adsContext.arc(ox, oy, radius, startAngle, endAngle);
+            adsContext.closePath();
+            adsContext.fill();
+          };
+
+          if (offLeft)   drawSemicircle(0,     cy, radiusH, -Math.PI / 2, Math.PI / 2);
+          if (offRight)  drawSemicircle(width,  cy, radiusH,  Math.PI / 2, Math.PI * 1.5);
+          if (offTop)    drawSemicircle(cx,     0,  radiusW,  0,           Math.PI);
+          if (offBottom) drawSemicircle(cx, height,  radiusW, -Math.PI,    0);
         }
       };
 
@@ -236,15 +318,12 @@ export function renderHtml(initialMode: ModeConfig): string {
         }
 
         pixel.style.color = player.color;
-        pixel.style.translate = player.x + "px " + player.y + "px";
+        pixel.style.translate = (player.x + cameraX) + "px " + (player.y + cameraY) + "px";
         pixel.classList.toggle("self", player.id === selfId);
       };
 
       const syncAds = (ads) => {
         const liveIds = new Set(ads.map((advert) => advert.id));
-        const width = arena.clientWidth;
-        const height = arena.clientHeight;
-        const cellSize = currentMode.pixelSize;
         let adsChanged = false;
 
         for (const advert of ads) {
@@ -257,6 +336,10 @@ export function renderHtml(initialMode: ModeConfig): string {
           if (advertChanged) {
             adsChanged = true;
             advertRemovedSets.set(advert.id, new Set(advert.removed));
+
+            if (!sameAd) {
+              advertAppearTimes.set(advert.id, Date.now());
+            }
           }
 
           advertStates.set(advert.id, advert);
@@ -267,6 +350,7 @@ export function renderHtml(initialMode: ModeConfig): string {
           if (!liveIds.has(id)) {
             advertStates.delete(id);
             advertRemovedSets.delete(id);
+            advertAppearTimes.delete(id);
             adsChanged = true;
           }
         }
@@ -319,9 +403,26 @@ export function renderHtml(initialMode: ModeConfig): string {
             const nextY = node.y + (previousY - node.y) * currentMode.trailFollow;
             node.x = nextX;
             node.y = nextY;
-            node.element.style.translate = nextX + "px " + nextY + "px";
+            node.element.style.translate = (nextX + cameraX) + "px " + (nextY + cameraY) + "px";
             previousX = nextX;
             previousY = nextY;
+          }
+        }
+
+        if (advertAppearTimes.size > 0) {
+          const now = Date.now();
+          let anyActive = false;
+
+          for (const [id, appearTime] of advertAppearTimes) {
+            if (now - appearTime < AD_APPEAR_DURATION) {
+              anyActive = true;
+            } else {
+              advertAppearTimes.delete(id);
+            }
+          }
+
+          if (anyActive) {
+            renderAds();
           }
         }
 
@@ -421,7 +522,13 @@ export function renderHtml(initialMode: ModeConfig): string {
         socket = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/websocket");
 
         socket.addEventListener("message", (event) => {
-          const message = JSON.parse(event.data);
+          let message;
+
+          try {
+            message = JSON.parse(event.data);
+          } catch {
+            return;
+          }
 
           if (message.type === "welcome") {
             selfId = message.id;
@@ -459,8 +566,8 @@ export function renderHtml(initialMode: ModeConfig): string {
       const pointerToArenaPosition = (event) => {
         const rect = arena.getBoundingClientRect();
         return {
-          x: Math.round(event.clientX - rect.left - rect.width / 2),
-          y: Math.round(event.clientY - rect.top - rect.height / 2)
+          x: Math.round(event.clientX - rect.left - rect.width / 2 - cameraX),
+          y: Math.round(event.clientY - rect.top - rect.height / 2 - cameraY)
         };
       };
 
@@ -553,19 +660,49 @@ export function renderHtml(initialMode: ModeConfig): string {
         pressedKeys.clear();
         stopMovementLoop();
         draggingPointerId = null;
+        panPointerId = null;
       });
 
       window.addEventListener("resize", fitAdsCanvas);
 
+      arena.addEventListener("contextmenu", (event) => event.preventDefault());
+
       arena.addEventListener("pointerdown", (event) => {
+        event.preventDefault();
+
+        if (event.button === 2 || event.button === 1) {
+          panPointerId = event.pointerId;
+          panStartX = event.clientX;
+          panStartY = event.clientY;
+          panStartCamX = cameraX;
+          panStartCamY = cameraY;
+          arena.setPointerCapture(event.pointerId);
+          arena.style.cursor = "grabbing";
+          return;
+        }
+
         draggingPointerId = event.pointerId;
         arena.setPointerCapture(event.pointerId);
-        event.preventDefault();
         const position = pointerToArenaPosition(event);
         sendPosition(position.x, position.y);
       });
 
       arena.addEventListener("pointermove", (event) => {
+        if (event.pointerId === panPointerId) {
+          cameraX = clamp(panStartCamX + (event.clientX - panStartX), -960, 960);
+          cameraY = clamp(panStartCamY + (event.clientY - panStartY), -540, 540);
+          document.documentElement.style.setProperty("--cam-x", cameraX + "px");
+          document.documentElement.style.setProperty("--cam-y", cameraY + "px");
+          renderAds();
+          for (const [id, pixel] of pixels) {
+            const player = playerStates.get(id);
+            if (player) {
+              pixel.style.translate = (player.x + cameraX) + "px " + (player.y + cameraY) + "px";
+            }
+          }
+          return;
+        }
+
         if (event.pointerType === "mouse" || draggingPointerId === event.pointerId) {
           event.preventDefault();
           const position = pointerToArenaPosition(event);
@@ -574,6 +711,15 @@ export function renderHtml(initialMode: ModeConfig): string {
       });
 
       const stopDragging = (event) => {
+        if (event.pointerId === panPointerId) {
+          if (arena.hasPointerCapture(event.pointerId)) {
+            arena.releasePointerCapture(event.pointerId);
+          }
+          panPointerId = null;
+          arena.style.cursor = "";
+          return;
+        }
+
         if (draggingPointerId !== event.pointerId) {
           return;
         }
@@ -588,7 +734,9 @@ export function renderHtml(initialMode: ModeConfig): string {
       arena.addEventListener("pointerup", stopDragging);
       arena.addEventListener("pointercancel", stopDragging);
       arena.addEventListener("lostpointercapture", (event) => {
-        if (draggingPointerId === event.pointerId) {
+        if (event.pointerId === panPointerId) {
+          panPointerId = null;
+        } else if (draggingPointerId === event.pointerId) {
           draggingPointerId = null;
         }
       });
